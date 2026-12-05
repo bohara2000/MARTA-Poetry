@@ -9,7 +9,7 @@ scipy==1.17.1
 pyfluidsynth==1.3.4
 python-dotenv==1.1.0
 azure-storage-blob==12.24.0
+azure-cosmos==4.7.0
 
-# NOTE: FluidSynth system library must also be installed on the host.
-# In your Function App > Configuration > Startup Command, or via a startup script:
-#   apt-get install -y fluidsynth timgm6mb-soundfont-gm
+# Native deps (libfluidsynth, ffmpeg, TimGM6mb soundfont) are installed by
+# functions/Dockerfile — this app must be deployed as a custom container.

@@ -14,6 +14,7 @@ from audio_service import get_audio_service
 import csv
 import json
 import os
+import re
 import asyncio
 from datetime import datetime
 from pathlib import Path
@@ -212,6 +213,77 @@ def generate_creative_title(
 _stream_scheduler = None  # set during lifespan startup
 
 
+# ---------------------------------------------------------------------------
+# Graph persistence
+# In Cosmos mode the graph has no JSON path, so graph.save_graph() can't
+# persist anything; new poems must be written to Cosmos explicitly. Document
+# shapes match scripts/migrate_to_cosmos.py (poems: partition /type = "poem";
+# graph: partition /nodeType).
+# ---------------------------------------------------------------------------
+
+def _cosmos_id(value: str) -> str:
+    """Cosmos ids can't contain / \\ ? # (same rule as migrate_to_cosmos.py)."""
+    return re.sub(r"[/\\?#]", "_", str(value)).replace(" ", "_").strip() or "node"
+
+
+def _persist_poem(graph, poem_id: str) -> None:
+    """Persist a newly added poem (and the entity nodes it links to)."""
+    if not getattr(graph, "cosmos_db_mode", False):
+        graph.save_graph()
+        return
+
+    from services.cosmos_db_client import (
+        upsert_item, COSMOS_CONTAINER_POEMS, COSMOS_CONTAINER_GRAPH,
+    )
+    g = graph.graph
+    node = g.nodes[poem_id]
+    targets = list(dict.fromkeys(g.successors(poem_id)))
+    upsert_item({
+        "id":          _cosmos_id(poem_id),
+        "type":        "poem",
+        "title":       node.get("title", "Untitled"),
+        # add_poem() stores the body as "content"; readers (graph loader,
+        # stream generator) expect "text".
+        "text":        node.get("text") or node.get("content", ""),
+        "route_id":    node.get("route_id", ""),
+        "created_at":  node.get("created_at", datetime.utcnow().isoformat()),
+        "metadata":    node.get("metadata", {}),
+        "connections": [_cosmos_id(t) for t in targets],
+    }, COSMOS_CONTAINER_POEMS)
+
+    # Theme / imagery / emotion / sound-device nodes, so the poem's
+    # connections resolve to real nodes when the graph is reloaded.
+    for t in targets:
+        attrs = g.nodes[t]
+        node_type = attrs.get("type", "unknown")
+        if node_type == "poem":
+            continue
+        upsert_item({
+            **{k: v for k, v in attrs.items() if k != "id" and not k.startswith("_")},
+            "id":          _cosmos_id(t),
+            "nodeType":    node_type,
+            "connections": [_cosmos_id(x) for x in dict.fromkeys(g.successors(t))],
+        }, COSMOS_CONTAINER_GRAPH)
+
+
+def _persist_audio_files(graph, poem_id: str, audio_files: list) -> None:
+    """
+    Persist a poem's audio_files list. In Cosmos mode, merge into the stored
+    document's metadata: poems loaded from Cosmos have their metadata spread
+    across node attributes, so writing the node's "metadata" back would wipe
+    the stored metadata.
+    """
+    if not getattr(graph, "cosmos_db_mode", False):
+        graph.save_graph()
+        return
+
+    from services.cosmos_db_client import get_container_client, COSMOS_CONTAINER_POEMS
+    container = get_container_client(COSMOS_CONTAINER_POEMS)
+    doc = container.read_item(item=_cosmos_id(poem_id), partition_key="poem")
+    doc.setdefault("metadata", {})["audio_files"] = audio_files
+    container.replace_item(item=doc["id"], body=doc)
+
+
 def _run_stream_generation():
     """Background task: generate a new stream and upload it to blob storage."""
     duration_min = int(os.getenv("STREAM_REGEN_MINUTES", "10"))
@@ -241,10 +313,14 @@ async def lifespan(app: FastAPI):
         print(f"⚠ Failed to initialize graph: {e}")
         print("  Graph will be created on first use")
 
-    # Start stream regeneration scheduler
+    # In-process stream scheduler — OFF by default. Production regeneration runs
+    # in the regenerate_stream timer function (functions/function_app.py), which
+    # doesn't depend on this web app being awake. Set STREAM_REGEN_ENABLED=true
+    # only for local experiments; never alongside the Function, or streams will
+    # be generated twice.
     global _stream_scheduler
     regen_interval = int(os.getenv("STREAM_REGEN_INTERVAL_MINUTES", "480"))
-    regen_enabled   = os.getenv("STREAM_REGEN_ENABLED", "true").lower() == "true"
+    regen_enabled   = os.getenv("STREAM_REGEN_ENABLED", "false").lower() == "true"
     if regen_enabled:
         try:
             from apscheduler.schedulers.background import BackgroundScheduler
@@ -272,8 +348,11 @@ async def lifespan(app: FastAPI):
         print("✓ Stream scheduler stopped")
     try:
         graph = get_poetry_graph()
-        graph.save_graph()
-        print("✓ Poetry graph saved")
+        if getattr(graph, "cosmos_db_mode", False):
+            print("✓ Poetry graph lives in Cosmos DB — nothing to save on shutdown")
+        else:
+            graph.save_graph()
+            print("✓ Poetry graph saved")
     except Exception as e:
         print(f"⚠ Failed to save graph: {e}")
 
@@ -488,8 +567,8 @@ async def generate_poem_for_route(
             }
         )
         
-        # Save graph
-        graph.save_graph()
+        # Save graph (JSON file, or Cosmos DB when the graph was loaded from it)
+        _persist_poem(graph, poem_id)
         
     except Exception as e:
         print(f"Failed to save to graph: {e}")
@@ -863,7 +942,7 @@ async def generate_poem_audio(request: AudioGenerationRequest, graph: ExtendedPo
 
                         metadata["audio_files"] = audio_files
                         graph.graph.nodes[request.poem_id]["metadata"] = metadata
-                        graph.save_graph()
+                        _persist_audio_files(graph, request.poem_id, audio_files)
 
                         # Include updated audio_files in response
                         result["audio_files"] = audio_files
@@ -1060,7 +1139,11 @@ async def radio_schedule():
                 "interval_minutes": int(os.getenv("STREAM_REGEN_INTERVAL_MINUTES", "480")),
                 "duration_minutes": int(os.getenv("STREAM_REGEN_MINUTES", "10")),
             }
-    return {"enabled": False, "reason": os.getenv("STREAM_REGEN_ENABLED", "true")}
+    return {
+        "enabled": False,
+        "reason": "Stream regeneration runs in the Azure Function 'regenerate_stream' "
+                  "(every 8 hours, 00:00/08:00/16:00 UTC), not in this app.",
+    }
 
 
 @app.get("/api/radio/status")

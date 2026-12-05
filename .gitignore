@@ -9,9 +9,10 @@ backend/audio/*.mp3
 
 # Ignore the entire virtual environment directory
 backend/venv/
+functions/.venv/
 
 # Ignore all Python pycache files
-backend/**/__pycache__/
+**/__pycache__/
 
 # Ignore the frontend node_modules directory
 frontend/node_modules/
@@ -25,3 +26,4 @@ frontend/node_modules/
 *.zip
 
 scripts/setup_github_secret.sh
+functions/local.settings.json

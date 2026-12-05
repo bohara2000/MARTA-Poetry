@@ -42,7 +42,9 @@ load_dotenv()
 SAMPLE_RATE      = 44100
 TTS_SPEED        = 0.85
 TTS_MODEL        = "tts-1"
-SF2_PATH         = "/usr/share/sounds/sf2/TimGM6mb.sf2"
+SF2_PATH         = os.getenv("SF2_PATH", "/usr/share/sounds/sf2/TimGM6mb.sf2")
+BACKEND_DIR      = Path(__file__).resolve().parent
+DATA_DIR         = BACKEND_DIR / "data"
 GM_BASS_ACOUSTIC = 32   # Acoustic Bass (upright)
 GM_VIBRAPHONE    = 11   # Vibraphone
 GM_MARIMBA       = 12   # Marimba
@@ -259,6 +261,25 @@ def make_soundscape(
     drone      *= 0.82 + 0.18 * np.sin(2*np.pi*breath_rate*t)
     drone       = drone / (np.abs(drone).max()+1e-9) * (0.22 * bass_weight)
 
+    # — LAYER 7: Hum quirk — (applied here, before mixing; touches only drone, no RNG)
+    if "hums at stops" in quirks:
+        hum_interval = grid.samples(grid.measures(4))
+        hum_dur      = grid.samples(grid.measures(1))
+        hum_t_local  = np.linspace(0, grid.measures(1), hum_dur)
+        hum_env_loc  = np.concatenate([
+            np.linspace(0,1,hum_dur//4), np.ones(hum_dur//2),
+            np.linspace(1,0,hum_dur - hum_dur//4 - hum_dur//2),
+        ])
+        hum_tone = np.sin(2*np.pi*base_hz*1.5*hum_t_local)*hum_env_loc*0.07
+        for i in range(0, n-hum_dur, hum_interval):
+            drone[i:i+hum_dur] += hum_tone
+
+    # Layers are summed into `mix` as each one is finished (same order as the
+    # original drone+pad+bass+texture+pulse+movement+layer8, so output is
+    # bit-identical) and freed right away, to keep peak memory low.
+    mix = drone
+    del drone
+
     # — LAYER 2: Chord pad —
     pad          = np.zeros(n)
     attack_samp  = grid.samples(grid.beats(1.5))
@@ -285,6 +306,8 @@ def make_soundscape(
     lp_sos = sp_signal.butter(2, 1400, btype="lowpass", fs=SAMPLE_RATE, output="sos")
     pad    = sp_signal.sosfilt(lp_sos, pad)
     pad    = pad / (np.abs(pad).max()+1e-9) * 0.34
+    mix   += pad
+    del pad
 
     # — LAYER 3: SF2 acoustic bass —
     note_dur_sec = grid.beat_sec
@@ -316,6 +339,8 @@ def make_soundscape(
     lp_bass = sp_signal.butter(2, 600, btype="lowpass", fs=SAMPLE_RATE, output="sos")
     bass    = sp_signal.sosfilt(lp_bass, bass)
     bass    = bass / (np.abs(bass).max()+1e-9) * (0.58 * bass_weight)
+    mix    += bass
+    del bass
 
     # — LAYER 4: Ambient texture —
     noise    = rng.normal(0, 1, n)
@@ -334,6 +359,8 @@ def make_soundscape(
         texture[i:end] = sp_signal.sosfilt(sos, noise[i:end])
     texture  = texture / (np.abs(texture).max()+1e-9)
     texture *= (themes.get("urban_life",0.5)*0.05 + themes.get("darkness",0.0)*0.07 + 0.018)
+    mix     += texture
+    del texture, noise, sweep
 
     # — LAYER 5: Euclidean heartbeat —
     def heart_tone(freq_hz, dur_samp, amp):
@@ -378,6 +405,8 @@ def make_soundscape(
     pulse      = pulse + 0.35*pulse_wet
     pulse     /= np.abs(pulse).max()+1e-9
     pulse     *= (0.88 * bass_weight)
+    mix       += pulse
+    del pulse, pulse_wet
 
     # — LAYER 6: Movement events —
     movement       = np.zeros(n)
@@ -392,19 +421,8 @@ def make_soundscape(
         glide_hz = base_hz*1.2*(1+0.08*np.sin(np.pi*ev_t/grid.measures(2)))
         ev_phase = 2*np.pi*np.cumsum(glide_hz)/SAMPLE_RATE
         movement[i:i+event_dur_samp] += ev_env * np.sin(ev_phase) * 0.05
-
-    # — LAYER 7: Hum quirk —
-    if "hums at stops" in quirks:
-        hum_interval = grid.samples(grid.measures(4))
-        hum_dur      = grid.samples(grid.measures(1))
-        hum_t_local  = np.linspace(0, grid.measures(1), hum_dur)
-        hum_env_loc  = np.concatenate([
-            np.linspace(0,1,hum_dur//4), np.ones(hum_dur//2),
-            np.linspace(1,0,hum_dur - hum_dur//4 - hum_dur//2),
-        ])
-        hum_tone = np.sin(2*np.pi*base_hz*1.5*hum_t_local)*hum_env_loc*0.07
-        for i in range(0, n-hum_dur, hum_interval):
-            drone[i:i+hum_dur] += hum_tone
+    mix += movement
+    del movement
 
     # — LAYER 8: Selectable high layer — "arp" | "pad" | "strings" ——————————
     if layer8_mode == "pad":
@@ -557,7 +575,8 @@ def make_soundscape(
         layer8  = arp / (np.abs(arp).max() + 1e-9) * (0.28 + brightness * 0.08)
 
     # — Mix —
-    mix = drone + pad + bass + texture + pulse + movement + layer8
+    mix += layer8
+    del layer8
     fi  = grid.samples(grid.measures(2))
     fo  = grid.samples(grid.measures(4))
     if n > fi + fo:
@@ -565,7 +584,8 @@ def make_soundscape(
     else:
         env = np.ones(n)
     mix *= env
-    return (mix / (np.abs(mix).max()+1e-9)).astype(np.float32)
+    mix /= (np.abs(mix).max()+1e-9)
+    return mix.astype(np.float32)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -770,25 +790,69 @@ def build_announcement(client: OpenAI, text: str = "") -> AudioSegment:
 # ─────────────────────────────────────────────────────────────────────────────
 # Main stream builder
 # ─────────────────────────────────────────────────────────────────────────────
-def build_stream(target_minutes: int = 10, seed: int | None = None):
+def _with_text(node: dict) -> dict:
+    """Poems made by ExtendedPoetryGraph.add_poem() keep their body in "content"."""
+    if not (node.get("text") or "").strip() and node.get("content"):
+        return {**node, "text": node["content"]}
+    return node
+
+
+def _load_poem_nodes() -> tuple[list[dict], str]:
+    """
+    Return (poem_nodes, source). Production poems live in Cosmos DB, so read
+    from there when COSMOS_ENDPOINT is set; the bundled poetry_graph.json is a
+    snapshot and is only used locally or as a last-resort fallback.
+    """
+    if os.getenv("COSMOS_ENDPOINT"):
+        try:
+            from services.cosmos_db_client import get_items, COSMOS_CONTAINER_POEMS
+            docs = get_items(
+                "SELECT c.id, c.title, c.text, c.content, c.route_id FROM c",
+                container_name=COSMOS_CONTAINER_POEMS,
+            )
+            if docs:
+                return [_with_text({**d, "type": "poem"}) for d in docs], "cosmos"
+            print("⚠️  Cosmos DB returned no poems — falling back to poetry_graph.json")
+        except Exception as e:
+            print(f"⚠️  Cosmos DB poem load failed ({e}) — falling back to poetry_graph.json")
+
+    with open(DATA_DIR / "poetry_graph.json") as f:
+        return [_with_text(n) for n in json.load(f)["nodes"]], "json"
+
+
+def build_stream(
+    target_minutes: int = 10,
+    seed: int | None = None,
+    output_dir: str | Path | None = None,
+    require_upload: bool = False,
+    keep_local: bool = True,
+) -> dict:
+    """
+    Build a stream MP3 and upload it to blob storage.
+
+    require_upload: raise if the blob upload fails (used by the scheduled
+                    Azure Function so a failed upload marks the run as failed).
+    keep_local:     keep the exported MP3 on disk after a successful upload.
+
+    Returns the upload_stream() result dict plus "output_path".
+    """
     api_key = os.getenv("OPENAI_API_KEY")
     if not api_key:
-        sys.exit("❌  OPENAI_API_KEY not set")
+        raise RuntimeError("OPENAI_API_KEY not set")
     client = OpenAI(api_key=api_key)
 
     if not Path(SF2_PATH).exists():
-        sys.exit(f"❌  SF2 not found: {SF2_PATH}")
+        raise RuntimeError(f"SF2 not found: {SF2_PATH}")
 
     # ── Load data ──────────────────────────────────────────────────────────
-    with open("data/poetry_graph.json") as f:
-        graph = json.load(f)
-    with open("data/route_personalities.json") as f:
+    poem_nodes, poem_source = _load_poem_nodes()
+    with open(DATA_DIR / "route_personalities.json") as f:
         personalities = json.load(f)
-    with open("data/character_profiles.json") as f:
+    with open(DATA_DIR / "character_profiles.json") as f:
         characters = json.load(f)
 
     all_poems = [
-        nd for nd in graph["nodes"]
+        nd for nd in poem_nodes
         if nd.get("type") == "poem"
         and nd.get("route_id", "").startswith("MARTA_")
         and len(nd.get("text", "").split()) >= MIN_POEM_WORDS
@@ -820,11 +884,14 @@ def build_stream(target_minutes: int = 10, seed: int | None = None):
     print("=" * 58)
     print(f"  MARTA Poetry Audio Stream Generator")
     print(f"  Target  : {target_minutes} min  ({target_sec}s)")
-    print(f"  Poems   : {len(poem_order)} available  (≥{MIN_POEM_WORDS} words)")
+    print(f"  Poems   : {len(poem_order)} available  (≥{MIN_POEM_WORDS} words, source={poem_source})")
     print(f"  Seed    : {actual_seed}")
     print(f"  SF2     : {Path(SF2_PATH).name}")
     print("=" * 58)
     print()
+
+    if not poem_order:
+        raise RuntimeError(f"No eligible poems found (source={poem_source})")
 
     # ── Opening announcement ───────────────────────────────────────────────
     opening = build_announcement(client)
@@ -878,8 +945,9 @@ def build_stream(target_minutes: int = 10, seed: int | None = None):
 
     # ── Export ─────────────────────────────────────────────────────────────
     ts          = datetime.now().strftime("%Y%m%d_%H%M%S")
-    output_path = Path(f"audio/stream_{ts}.mp3")
-    output_path.parent.mkdir(exist_ok=True)
+    out_dir     = Path(output_dir) if output_dir else BACKEND_DIR / "audio"
+    output_path = out_dir / f"stream_{ts}.mp3"
+    output_path.parent.mkdir(parents=True, exist_ok=True)
 
     print(f"💾  Exporting {len(stream)/1000:.0f}s → {output_path} …")
     stream.export(
@@ -901,7 +969,9 @@ def build_stream(target_minutes: int = 10, seed: int | None = None):
     print(f"   Size     : {size_mb:.1f} MB")
     print(f"   Seed     : {actual_seed}")
 
-    # ── Upload to blob storage (non-fatal) ──────────────────────────────────
+    # ── Upload to blob storage ───────────────────────────────────────────────
+    # Non-fatal by default (local CLI use); fatal when require_upload=True.
+    result = {"uploaded": False, "url": str(output_path), "archive_url": None, "meta": {}}
     try:
         from stream_uploader import upload_stream
         result = upload_stream(
@@ -911,14 +981,25 @@ def build_stream(target_minutes: int = 10, seed: int | None = None):
                 "poem_count":   poem_count,
                 "seed":         actual_seed,
                 "target_min":   target_minutes,
+                "poem_source":  poem_source,
             },
         )
-        if result["uploaded"]:
-            print(f"\n📻  Live at: {result['url']}")
     except Exception as e:
+        if require_upload:
+            raise RuntimeError(f"Stream upload failed: {e}") from e
         print(f"\n⚠️  Upload skipped: {e}")
 
-    print(f"\nPlay: xdg-open {output_path}")
+    if result["uploaded"]:
+        print(f"\n📻  Live at: {result['url']}")
+        if not keep_local:
+            output_path.unlink(missing_ok=True)
+    elif require_upload:
+        raise RuntimeError("Stream upload failed: blob storage not configured or unreachable")
+    else:
+        print(f"\nPlay: xdg-open {output_path}")
+
+    result["output_path"] = str(output_path)
+    return result
 
 
 if __name__ == "__main__":

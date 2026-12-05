@@ -1,0 +1,13 @@
+# Build context is the repo root; send only what functions/Dockerfile copies.
+*
+!functions/requirements.txt
+!functions/host.json
+!functions/function_app.py
+!backend/stream_generator.py
+!backend/stream_uploader.py
+!backend/config.py
+!backend/services/__init__.py
+!backend/services/cosmos_db_client.py
+!backend/data/route_personalities.json
+!backend/data/character_profiles.json
+!backend/data/poetry_graph.json
