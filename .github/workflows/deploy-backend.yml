@@ -1,0 +1,79 @@
+name: Deploy Backend to Azure App Service
+
+# Zip-deploys backend/ (as committed: no .env, venv or local audio) to
+# marta-poetry-app. App Service builds the dependencies itself
+# (SCM_DO_BUILD_DURING_DEPLOYMENT), so this only packages and uploads.
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'backend/**'
+      - '.github/workflows/deploy-backend.yml'
+  workflow_dispatch:
+
+permissions:
+  id-token: write   # Azure login via OIDC (federated credential on main)
+  contents: read
+
+concurrency:
+  group: deploy-backend
+  cancel-in-progress: false
+
+env:
+  RESOURCE_GROUP: MartaPoetryRG
+  APP_NAME: marta-poetry-app
+  APP_URL: https://marta-poetry-app.azurewebsites.net
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    name: Deploy backend
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check Python syntax
+        run: python3 -m compileall -q backend -x '(^|/)(venv|tests)/'
+
+      - name: Package backend
+        working-directory: backend
+        run: |
+          zip -qr ../app.zip . -x 'tests/*' 'test_*.py' '__pycache__/*' '*/__pycache__/*' '*.pyc'
+          ls -lh ../app.zip
+
+      - name: Azure login
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Deploy
+        run: |
+          az webapp deploy \
+            --resource-group "$RESOURCE_GROUP" \
+            --name "$APP_NAME" \
+            --src-path app.zip \
+            --type zip \
+            --clean true \
+            --restart true
+
+      - name: Health check
+        run: |
+          # The previous container keeps answering for a minute or two after a
+          # deploy, so this proves the site is up, not which build answered.
+          for i in $(seq 1 30); do
+            code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 30 "$APP_URL/api/radio/status" || true)
+            if [ "$code" = "200" ]; then
+              echo "✓ $APP_URL/api/radio/status returned 200"
+              curl -s --max-time 30 "$APP_URL/api/narrative/status" \
+                | python3 -c 'import sys,json; print("Narrative:", json.load(sys.stdin)["summary"])' || true
+              exit 0
+            fi
+            echo "Waiting for the app (HTTP $code)…"
+            sleep 20
+          done
+          echo "::error::Backend did not return 200 within 10 minutes"
+          exit 1

@@ -1,0 +1,120 @@
+name: Deploy Stream Function (container)
+
+# Builds functions/Dockerfile in ACR and points marta-poetry-stream at the
+# new image, tagged with the commit SHA. The build context holds only the
+# files whitelisted in functions/Dockerfile.dockerignore.
+#
+# Updating the image restarts the Function host: a stream or poem run that is
+# in progress at that moment is cut short. Runs are at 00/08/16 UTC (stream,
+# ~7 min) and 07/15/23 UTC (poems, ~4 min).
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'functions/**'
+      - 'backend/stream_generator.py'
+      - 'backend/stream_uploader.py'
+      - 'backend/config.py'
+      - 'backend/services/__init__.py'
+      - 'backend/services/cosmos_db_client.py'
+      - 'backend/data/route_personalities.json'
+      - 'backend/data/character_profiles.json'
+      - 'backend/data/poetry_graph.json'
+      - '.github/workflows/deploy-stream-function.yml'
+  workflow_dispatch:
+
+permissions:
+  id-token: write   # Azure login via OIDC (federated credential on main)
+  contents: read
+
+concurrency:
+  group: deploy-stream-function
+  cancel-in-progress: false
+
+env:
+  RESOURCE_GROUP: MartaPoetryRG
+  FUNCTION_APP: marta-poetry-stream
+  ACR_NAME: martapoetryacr
+  IMAGE_REPO: marta-poetry-functions
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    name: Build image and deploy
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Stage build context
+        run: |
+          # Copy exactly the files the Dockerfile.dockerignore whitelist allows.
+          mkdir -p ctx/functions
+          cp functions/Dockerfile ctx/functions/Dockerfile
+          grep '^!' functions/Dockerfile.dockerignore | sed 's/^!//' | while read -r f; do
+            mkdir -p "ctx/$(dirname "$f")"
+            cp "$f" "ctx/$f"
+          done
+          find ctx -type f | sort
+
+      - name: Azure login
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Build image in ACR
+        run: |
+          TAG="${GITHUB_SHA::7}"
+          echo "TAG=$TAG" >> "$GITHUB_ENV"
+          az acr build \
+            --registry "$ACR_NAME" \
+            --image "$IMAGE_REPO:$TAG" \
+            --image "$IMAGE_REPO:latest" \
+            --file ctx/functions/Dockerfile \
+            ctx
+
+      - name: Point the Function app at the new image
+        run: |
+          IMAGE="$ACR_NAME.azurecr.io/$IMAGE_REPO:$TAG"
+          echo "Deploying $IMAGE"
+          az functionapp config set \
+            --resource-group "$RESOURCE_GROUP" \
+            --name "$FUNCTION_APP" \
+            --linux-fx-version "DOCKER|$IMAGE" \
+            --query linuxFxVersion -o tsv
+          echo "DEPLOYED_AT=$(date +%s)" >> "$GITHUB_ENV"
+
+      - name: Wait for the new host
+        run: |
+          # The old container keeps answering while the new image is pulled.
+          # Wait until the host's uptime is shorter than the time since the
+          # image change, i.e. it started after the deploy.
+          KEY=$(az functionapp keys list -g "$RESOURCE_GROUP" -n "$FUNCTION_APP" --query masterKey -o tsv)
+          echo "::add-mask::$KEY"
+          BASE="https://$FUNCTION_APP.azurewebsites.net"
+          for i in $(seq 1 40); do
+            sleep 15
+            STATUS=$(curl -s --max-time 20 "$BASE/admin/host/status?code=$KEY" || true)
+            read -r STATE UPTIME < <(echo "$STATUS" | python3 -c 'import sys,json
+          try:
+              d=json.load(sys.stdin); print(d.get("state","?"), int(d.get("processUptime",10**12))//1000)
+          except Exception:
+              print("unreachable", 10**9)')
+            SINCE=$(( $(date +%s) - DEPLOYED_AT ))
+            echo "host: $STATE, up ${UPTIME}s, ${SINCE}s since deploy"
+            if [ "$STATE" = "Running" ] && [ "$UPTIME" -lt "$SINCE" ]; then
+              FUNCS=$(curl -s --max-time 20 "$BASE/admin/functions?code=$KEY" \
+                | python3 -c 'import sys,json; print(" ".join(sorted(f["name"] for f in json.load(sys.stdin))))')
+              echo "Functions: $FUNCS"
+              case "$FUNCS" in
+                *regenerate_stream*) echo "✓ New host is running $TAG"; exit 0 ;;
+              esac
+              echo "::error::Host is up but regenerate_stream is not loaded"
+              exit 1
+            fi
+          done
+          echo "::error::New host did not come up within 10 minutes"
+          exit 1
