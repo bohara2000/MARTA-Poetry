@@ -248,6 +248,7 @@ def _persist_poem(graph, poem_id: str) -> None:
         "route_id":    node.get("route_id", ""),
         "created_at":  node.get("created_at", datetime.utcnow().isoformat()),
         "metadata":    node.get("metadata", {}),
+        "narrative_role": node.get("narrative_role", "route_generated"),
         "connections": [_cosmos_id(t) for t in targets],
     }, COSMOS_CONTAINER_POEMS)
 

@@ -104,6 +104,8 @@ class ExtendedPoetryGraph:
             created_at=poem.get("created_at", ""),
             **poem.get("metadata", {})
         )
+        if poem.get("narrative_role"):
+            self.graph.nodes[poem_id]["narrative_role"] = poem["narrative_role"]
         
         # Add connections
         connections = poem.get("connections", [])
@@ -814,7 +816,24 @@ class ExtendedPoetryGraph:
             return False
         
         self.graph.nodes[poem_id]["narrative_role"] = role
+        self._persist_narrative_role(poem_id, role)
         return True
+
+    def _persist_narrative_role(self, poem_id: str, role: Optional[str]) -> None:
+        """
+        In Cosmos mode, write a poem's narrative role to its Cosmos document
+        (save_graph() only writes the local JSON). role=None clears it.
+        """
+        if not self.cosmos_db_mode:
+            return
+        from services.cosmos_db_client import get_container_client, COSMOS_CONTAINER_POEMS
+        container = get_container_client(COSMOS_CONTAINER_POEMS)
+        doc = container.read_item(item=poem_id, partition_key="poem")
+        if role:
+            doc["narrative_role"] = role
+        else:
+            doc.pop("narrative_role", None)
+        container.replace_item(item=doc["id"], body=doc)
     
     def get_core_poems(self) -> List[Dict[str, Any]]:
         """Get all poems marked as core narrative."""
@@ -977,6 +996,7 @@ class ExtendedPoetryGraph:
         # Remove narrative_role or set to None
         if "narrative_role" in self.graph.nodes[poem_id]:
             del self.graph.nodes[poem_id]["narrative_role"]
+        self._persist_narrative_role(poem_id, None)
         
         return True
     
