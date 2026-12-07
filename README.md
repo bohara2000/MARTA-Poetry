@@ -3,7 +3,9 @@ The MARTA Poetry Project generates poetry inspired by transit data from the Metr
 
 The goal is to create a system that interacts with a core canon of poems that serve as what is called The Homunculus. Each route will, based on its personality, either work with or against the narrative elements of The Homunculus.
 
-**Live app:** https://icy-sky-01432f40f.6.azurestaticapps.net
+**Listen live:** https://icy-sky-01432f40f.6.azurestaticapps.net/radio (public, no sign-in)
+
+**Full app:** https://icy-sky-01432f40f.6.azurestaticapps.net (requires a Microsoft account sign-in)
 
 ### Why this experiment matters
 
@@ -225,9 +227,9 @@ Each MARTA route is modeled as an opportunistic harvester of emotional value fro
 
 ### Radio Stream
 - **Continuous Audio Stream**: Auto-generated audio stream stitching together poems, ambient soundscapes, and transit announcements
-- **Auto-Regeneration**: Stream is rebuilt every 8 hours via APScheduler running in-process
+- **Auto-Regeneration**: Stream is rebuilt every 8 hours (00:00 / 08:00 / 16:00 UTC) by the timer-triggered Azure Function `regenerate_stream` in `functions/`, from poems stored in Cosmos DB. New poems for every route are generated one hour before each rebuild
 - **Azure Blob Storage delivery**: Stream and individual audio files are stored in and served from Azure Blob Storage
-- **Standalone Player**: Available at `/radio` for listening without the full UI
+- **Standalone Player**: Available at `/radio` for listening without the full UI; it is the only page that does not require sign-in
 
 ### Route Awareness + Live Context
 - **Context Service**: `GET /api/context?route_id=MARTA_5` returns live anchors, signals, history, and cache metadata
@@ -243,7 +245,8 @@ Each MARTA route is modeled as an opportunistic harvester of emotional value fro
 
 ### Azure Infrastructure
 - **Backend**: Python FastAPI app deployed to Azure App Service (`marta-poetry-app.azurewebsites.net`)
-- **Frontend**: React/Vite app deployed to Azure Static Web Apps (`icy-sky-01432f40f.6.azurestaticapps.net`)
+- **Frontend**: React/Vite app deployed to Azure Static Web Apps (`icy-sky-01432f40f.6.azurestaticapps.net`); Microsoft (AAD) sign-in required except for `/radio`
+- **Stream & Poem Jobs**: Azure Functions app `marta-poetry-stream`, deployed as a custom container (`functions/Dockerfile`) on its own App Service plan
 - **Poem Storage**: Azure Cosmos DB with JSON file fallback for local development
 - **Audio Storage**: Azure Blob Storage for audio files and radio stream segments
 - **Infrastructure as Code**: Bicep templates in `bicep/`
