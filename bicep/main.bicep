@@ -1,23 +1,52 @@
-// This Bicep file orchestrates the deployment of multiple resources including Storage Account, App Service, Cosmos DB, and Key Vault.
+// MARTA Poetry infrastructure (resource group MartaPoetryRG).
+//
+//   Frontend   Static Web App marta-poetry-frontend (Free, eastus2)
+//   Backend    App Service marta-poetry-app on marta-poetry-plan-linux (B1)
+//   Jobs       Function app marta-poetry-stream (custom container) on
+//              marta-poetry-stream-plan (B2), image from martapoetryacr
+//   Data       Cosmos DB martadb, Storage (audio + streams), Key Vault
+//   AI         Azure AI Services marta-openai (gpt-5.4-mini, gpt-4o)
+//   Telemetry  Application Insights marta-poetry-stream
+//
+// Deploy (see README.md in this folder):
+//   export MARTA_ADMIN_OBJECT_ID=$(az ad signed-in-user show --query id -o tsv)
+//   az deployment group what-if -g MartaPoetryRG -p bicep/main.bicepparam
 
-@description('The location where the resources will be deployed.')
+targetScope = 'resourceGroup'
+
+@description('Location for everything except the Static Web App.')
 param location string = 'eastus'
 
-@description('The name of the resource group where the resources will be deployed.')
-param resourceGroupName string = 'MartaPoetryRG'
+@description('Location for the Static Web App (not offered in eastus).')
+param staticWebAppLocation string = 'eastus2'
 
-@description('The object ID of the service principal or user who will have access to the Key Vault.')
-param keyVaultObjectId string
+@description('Object ID of the user who administers Key Vault secrets and uses the Foundry project.')
+param adminObjectId string
 
-@description('GitHub repository URL for Static Web App (for CI/CD). Leave empty to deploy manually.')
-param githubRepoUrl string = ''
+@description('Principal (service principal object) ID of the GitHub Actions deploy identity, marta-poetry-github-deploy. Empty skips its role assignments.')
+param githubDeployPrincipalId string = ''
 
-@description('GitHub personal access token for Static Web App (required if githubRepoUrl is provided).')
+@description('Resource ID of the Log Analytics workspace behind Application Insights.')
+param logAnalyticsWorkspaceId string
+
+@description('Function image as repository:tag in the registry.')
+param functionImage string = 'marta-poetry-functions:latest'
+
+@description('''Names (GUIDs) of existing role assignments, so redeploying matches them instead of
+failing with RoleAssignmentExists. Keys: acrPull, githubWebApp, githubFunction, githubRegistry,
+foundryUser. Missing keys get a generated GUID (fine for a new environment).''')
+param roleAssignmentNames object = {}
+
+@description('GitHub token; only needed when first linking the Static Web App to the repository.')
+@secure()
 param githubToken string = ''
+
+var keyVaultName = take(toLower('martakeyvault-${uniqueString(resourceGroup().id)}'), 24)
+var backendUrl = 'https://marta-poetry-app.azurewebsites.net'
+var frontendUrl = 'https://${staticWebApp.outputs.staticWebAppUrl}'
 
 module storage './storage.bicep' = {
   name: 'deployStorage'
-  scope: resourceGroup(resourceGroupName)
   params: {
     location: location
   }
@@ -25,62 +54,93 @@ module storage './storage.bicep' = {
 
 module cosmosDB './cosmosdb.bicep' = {
   name: 'deployCosmosDB'
-  scope: resourceGroup(resourceGroupName)
   params: {
     location: location
   }
 }
 
-module appService './app-service.bicep' = {
-  name: 'deployAppService'
-  scope: resourceGroup(resourceGroupName)
-  params: {
-    location: location
-  }
-}
-
-module functions './functions.bicep' = {
-  name: 'deployFunctions'
-  scope: resourceGroup(resourceGroupName)
-  dependsOn: [appService]
-  params: {
-    location: location
-  }
-}
-
-module openAi './openai-service.bicep' = if (deployOpenAi) {
+module openAi './openai-service.bicep' = {
   name: 'deployOpenAI'
-  scope: resourceGroup(resourceGroupName)
   params: {
     location: location
+    foundryUserObjectId: adminObjectId
+    foundryUserRoleAssignmentName: roleAssignmentNames.?foundryUser ?? ''
   }
 }
 
-module keyVault './keyvault.bicep' = {
-  name: 'deployKeyVault'
-  scope: resourceGroup(resourceGroupName)
+module registry './container-registry.bicep' = {
+  name: 'deployContainerRegistry'
   params: {
     location: location
-    objectId: keyVaultObjectId
-    cosmosDbResourceId: cosmosDB.outputs.cosmosDbResourceId
-    cosmosDbAccountName: cosmosDB.outputs.cosmosDbAccountName
-    cosmosDbEndpoint: cosmosDB.outputs.cosmosDbEndpoint
-    storageAccountResourceId: storage.outputs.storageAccountResourceId
-    storageAccountName: storage.outputs.storageAccountName
+    githubDeployPrincipalId: githubDeployPrincipalId
+    githubDeployRoleAssignmentName: roleAssignmentNames.?githubRegistry ?? ''
+  }
+}
+
+module monitoring './monitoring.bicep' = {
+  name: 'deployMonitoring'
+  params: {
+    location: location
+    logAnalyticsWorkspaceId: logAnalyticsWorkspaceId
   }
 }
 
 module staticWebApp './static-web-app.bicep' = {
   name: 'deployStaticWebApp'
-  scope: resourceGroup(resourceGroupName)
+  params: {
+    location: staticWebAppLocation
+    repositoryToken: githubToken
+  }
+}
+
+module appService './app-service.bicep' = {
+  name: 'deployAppService'
   params: {
     location: location
-    repositoryUrl: githubRepoUrl
-    repositoryToken: githubToken
-    appServiceUrl: 'https://${appService.outputs.appServiceName}.azurewebsites.net'
+    keyVaultName: keyVaultName
+    storageAccountName: storage.outputs.storageAccountName
+    cosmosDbEndpoint: cosmosDB.outputs.cosmosDbEndpoint
+    cosmosDbDatabaseName: cosmosDB.outputs.databaseName
+    corsOrigins: 'http://localhost:5173,${frontendUrl}'
+    githubDeployPrincipalId: githubDeployPrincipalId
+    githubDeployRoleAssignmentName: roleAssignmentNames.?githubWebApp ?? ''
+  }
+}
+
+module functions './functions.bicep' = {
+  name: 'deployFunctions'
+  params: {
+    location: location
+    registryName: registry.outputs.registryName
+    functionImage: functionImage
+    keyVaultName: keyVaultName
+    storageAccountName: storage.outputs.storageAccountName
+    appInsightsConnectionString: monitoring.outputs.connectionString
+    cosmosDbEndpoint: cosmosDB.outputs.cosmosDbEndpoint
+    cosmosDbDatabaseName: cosmosDB.outputs.databaseName
+    backendBaseUrl: backendUrl
+    acrPullRoleAssignmentName: roleAssignmentNames.?acrPull ?? ''
+    githubDeployPrincipalId: githubDeployPrincipalId
+    githubDeployRoleAssignmentName: roleAssignmentNames.?githubFunction ?? ''
+  }
+}
+
+module keyVault './keyvault.bicep' = {
+  name: 'deployKeyVault'
+  params: {
+    location: location
+    keyVaultName: keyVaultName
+    adminObjectId: adminObjectId
+    secretListReaderPrincipalIds: [appService.outputs.principalId]
+    secretGetReaderPrincipalIds: [functions.outputs.principalId]
+    cosmosDbAccountName: cosmosDB.outputs.cosmosDbAccountName
+    cosmosDbEndpoint: cosmosDB.outputs.cosmosDbEndpoint
+    storageAccountName: storage.outputs.storageAccountName
   }
 }
 
 output storageAccountName string = storage.outputs.storageAccountName
-output appServiceUrl string = 'https://${appService.outputs.appServiceName}.azurewebsites.net'
-output staticWebAppUrl string = staticWebApp.outputs.staticWebAppUrl
+output keyVaultName string = keyVault.outputs.keyVaultName
+output appServiceUrl string = appService.outputs.appServiceUrl
+output staticWebAppUrl string = frontendUrl
+output radioUrl string = '${frontendUrl}/radio'

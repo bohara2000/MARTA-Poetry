@@ -1,4 +1,4 @@
-// This Bicep file deploys a Storage Account with blob container for audio files.
+// Storage account for poem audio, radio streams, and the Function host's state.
 
 @description('The location where the resources will be deployed.')
 param location string
@@ -6,12 +6,15 @@ param location string
 @description('The prefix for the Storage Account name.')
 param storageAccountPrefix string = 'martastorage'
 
-@description('The name of the blob container for audio files.')
+@description('Blob container for per-poem TTS audio (served by the backend).')
 param audioBlobContainerName string = 'audio'
 
-var uniqueStorageAccountName = take(toLower('${storageAccountPrefix}${uniqueString(resourceGroup().id)}'),24)
+@description('Blob container for the radio stream (current.mp3, current.json, archive/).')
+param streamsBlobContainerName string = 'streams'
 
-resource storage 'Microsoft.Storage/storageAccounts@2021-09-01' = {
+var uniqueStorageAccountName = take(toLower('${storageAccountPrefix}${uniqueString(resourceGroup().id)}'), 24)
+
+resource storage 'Microsoft.Storage/storageAccounts@2023-05-01' = {
   name: uniqueStorageAccountName
   location: location
   kind: 'StorageV2'
@@ -22,10 +25,11 @@ resource storage 'Microsoft.Storage/storageAccounts@2021-09-01' = {
     accessTier: 'Hot'
     allowBlobPublicAccess: false
     minimumTlsVersion: 'TLS1_2'
+    supportsHttpsTrafficOnly: true
   }
 }
 
-resource blobService 'Microsoft.Storage/storageAccounts/blobServices@2021-09-01' = {
+resource blobService 'Microsoft.Storage/storageAccounts/blobServices@2023-05-01' = {
   parent: storage
   name: 'default'
   properties: {
@@ -36,13 +40,24 @@ resource blobService 'Microsoft.Storage/storageAccounts/blobServices@2021-09-01'
   }
 }
 
-resource audioContainer 'Microsoft.Storage/storageAccounts/blobServices/containers@2021-09-01' = {
+resource audioContainer 'Microsoft.Storage/storageAccounts/blobServices/containers@2023-05-01' = {
   parent: blobService
   name: audioBlobContainerName
   properties: {
     publicAccess: 'None'
   }
 }
+
+resource streamsContainer 'Microsoft.Storage/storageAccounts/blobServices/containers@2023-05-01' = {
+  parent: blobService
+  name: streamsBlobContainerName
+  properties: {
+    publicAccess: 'None'
+  }
+}
+
+// The azure-webjobs-hosts / azure-webjobs-secrets containers are created by
+// the Functions host itself and are not managed here.
 
 @description('Output the storage account name.')
 output storageAccountName string = storage.name
@@ -52,6 +67,9 @@ output blobEndpoint string = storage.properties.primaryEndpoints.blob
 
 @description('Output the audio container name.')
 output audioContainerName string = audioContainer.name
+
+@description('Output the streams container name.')
+output streamsContainerName string = streamsContainer.name
 
 @description('Output the storage account resource ID for Key Vault to reference.')
 output storageAccountResourceId string = storage.id

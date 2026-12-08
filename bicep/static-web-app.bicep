@@ -1,11 +1,22 @@
-param location string = resourceGroup().location
-param appName string = 'marta-poetry-frontend'
-param repositoryUrl string = ''
-param repositoryToken string = ''
-param repositoryBranch string = 'main'
-param appServiceUrl string = 'https://marta-poetry-app.azurewebsites.net'
+// Frontend: Static Web App (Free). Built and uploaded by
+// .github/workflows/deploy-frontend.yml with the deployment token, so no
+// build settings live here. Routing and Microsoft (AAD) sign-in are
+// configured in frontend/staticwebapp.config.json.
 
-// Static Web App for frontend
+@description('Static Web Apps are only offered in some regions (not eastus).')
+param location string = 'eastus2'
+
+param appName string = 'marta-poetry-frontend'
+
+@description('GitHub repository the app is linked to.')
+param repositoryUrl string = 'https://github.com/bohara2000/MARTA-Poetry'
+
+param repositoryBranch string = 'main'
+
+@description('GitHub token; only needed when first linking the repository.')
+@secure()
+param repositoryToken string = ''
+
 resource staticWebApp 'Microsoft.Web/staticSites@2023-12-01' = {
   name: appName
   location: location
@@ -16,22 +27,10 @@ resource staticWebApp 'Microsoft.Web/staticSites@2023-12-01' = {
   properties: {
     repositoryUrl: repositoryUrl
     branch: repositoryBranch
-    repositoryToken: repositoryToken
-    buildProperties: {
-      apiLocation: ''
-      appLocation: 'frontend'
-      appBuildCommand: 'npm run build'
-      outputLocation: 'dist'
-    }
-  }
-}
-
-// App settings with API endpoint
-resource staticWebAppConfig 'Microsoft.Web/staticSites/config@2023-12-01' = {
-  parent: staticWebApp
-  name: 'appsettings'
-  properties: {
-    VITE_API_URL: appServiceUrl
+    repositoryToken: empty(repositoryToken) ? null : repositoryToken
+    provider: 'GitHub'
+    stagingEnvironmentPolicy: 'Enabled'
+    allowConfigFileUpdates: true
   }
 }
 

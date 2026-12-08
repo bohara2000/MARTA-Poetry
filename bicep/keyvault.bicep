@@ -1,78 +1,92 @@
-// This Bicep file deploys an Azure Key Vault for securely storing secrets.
+// Key Vault for the app's secrets. Uses access policies (not Azure RBAC).
+//
+// Secrets derived from other resources in this template are written here.
+// Secrets that come from outside Azure, or from accounts this template only
+// references, are set by hand and are NOT managed by this file:
+//   AzureOpenAiApiKey, AzureOpenAiEndpoint, AzureOpenAiApiVersion,
+//   AzureOpenAiDeploymentName (currently gpt-5.4-mini), OpenAiApiKey,
+//   MapboxAccessToken, RailRtApiKey
+//
+// NOTE: the vault's accessPolicies list is replaced on every deployment, so
+// every identity that needs access must be listed here.
 
 @description('The location where the resources will be deployed.')
 param location string
 
 @description('The name of the Key Vault.')
-param keyVaultName string = 'martakeyvault'
+param keyVaultName string
 
-@description('The object ID of the service principal or user who will have access to the Key Vault.')
-param objectId string
+@description('Object ID of the user or group that administers the vault\'s secrets.')
+param adminObjectId string
 
-@description('Cosmos DB Account resource ID.')
-param cosmosDbResourceId string
+@description('Principal IDs that may read secrets (get + list): the web app.')
+param secretListReaderPrincipalIds array = []
 
-@description('Cosmos DB Account name.')
+@description('Principal IDs that may read secrets (get only): the Function app.')
+param secretGetReaderPrincipalIds array = []
+
+@description('Cosmos DB account name.')
 param cosmosDbAccountName string
 
 @description('Cosmos DB endpoint.')
 param cosmosDbEndpoint string
 
-@description('Storage Account resource ID.')
-param storageAccountResourceId string
-
 @description('Storage Account name.')
 param storageAccountName string
 
-var uniqueKeyVaultName = take(toLower('${keyVaultName}-${uniqueString(resourceGroup().id)}'), 24)
-
-// Reference existing resources to retrieve keys securely
-resource cosmosDbAccount 'Microsoft.DocumentDB/databaseAccounts@2021-06-15' existing = {
+resource cosmosDbAccount 'Microsoft.DocumentDB/databaseAccounts@2024-05-15' existing = {
   name: cosmosDbAccountName
 }
 
-resource storageAccount 'Microsoft.Storage/storageAccounts@2021-09-01' existing = {
+resource storageAccount 'Microsoft.Storage/storageAccounts@2023-05-01' existing = {
   name: storageAccountName
 }
 
-resource keyVault 'Microsoft.KeyVault/vaults@2021-06-01-preview' = {
-  name: uniqueKeyVaultName
+var adminPolicy = {
+  tenantId: subscription().tenantId
+  objectId: adminObjectId
+  permissions: {
+    keys: ['get', 'list']
+    secrets: ['get', 'list', 'set', 'delete']
+    certificates: ['get', 'list']
+  }
+}
+
+var listReaderPolicies = [for id in secretListReaderPrincipalIds: {
+  tenantId: subscription().tenantId
+  objectId: id
+  permissions: {
+    secrets: ['list', 'get']
+  }
+}]
+
+var getReaderPolicies = [for id in secretGetReaderPrincipalIds: {
+  tenantId: subscription().tenantId
+  objectId: id
+  permissions: {
+    secrets: ['get']
+  }
+}]
+
+resource keyVault 'Microsoft.KeyVault/vaults@2023-07-01' = {
+  name: keyVaultName
   location: location
   properties: {
     enabledForDeployment: true
     enabledForTemplateDeployment: true
     enabledForDiskEncryption: false
+    enableRbacAuthorization: false
+    enableSoftDelete: true
     tenantId: subscription().tenantId
     sku: {
       family: 'A'
       name: 'standard'
     }
-    accessPolicies: [
-      {
-        tenantId: subscription().tenantId
-        objectId: objectId
-        permissions: {
-          keys: [
-            'get'
-            'list'
-          ]
-          secrets: [
-            'get'
-            'list'
-            'set'
-            'delete'
-          ]
-          certificates: [
-            'get'
-            'list'
-          ]
-        }
-      }
-    ]
+    accessPolicies: concat([adminPolicy], listReaderPolicies, getReaderPolicies)
   }
 }
 
-resource cosmosDbConnectionStringSecret 'Microsoft.KeyVault/vaults/secrets@2021-06-01-preview' = {
+resource cosmosDbConnectionStringSecret 'Microsoft.KeyVault/vaults/secrets@2023-07-01' = {
   parent: keyVault
   name: 'CosmosDbConnectionString'
   properties: {
@@ -80,15 +94,7 @@ resource cosmosDbConnectionStringSecret 'Microsoft.KeyVault/vaults/secrets@2021-
   }
 }
 
-resource storageAccountConnectionStringSecret 'Microsoft.KeyVault/vaults/secrets@2021-06-01-preview' = {
-  parent: keyVault
-  name: 'StorageAccountConnectionString'
-  properties: {
-    value: 'DefaultEndpointsProtocol=https;AccountName=${storageAccountName};AccountKey=${storageAccount.listKeys().keys[0].value};EndpointSuffix=core.windows.net'
-  }
-}
-
-resource cosmosDbEndpointSecret 'Microsoft.KeyVault/vaults/secrets@2021-06-01-preview' = {
+resource cosmosDbEndpointSecret 'Microsoft.KeyVault/vaults/secrets@2023-07-01' = {
   parent: keyVault
   name: 'CosmosDbEndpoint'
   properties: {
@@ -96,7 +102,7 @@ resource cosmosDbEndpointSecret 'Microsoft.KeyVault/vaults/secrets@2021-06-01-pr
   }
 }
 
-resource cosmosDbKeySecret 'Microsoft.KeyVault/vaults/secrets@2021-06-01-preview' = {
+resource cosmosDbKeySecret 'Microsoft.KeyVault/vaults/secrets@2023-07-01' = {
   parent: keyVault
   name: 'CosmosDbKey'
   properties: {
@@ -104,7 +110,15 @@ resource cosmosDbKeySecret 'Microsoft.KeyVault/vaults/secrets@2021-06-01-preview
   }
 }
 
-resource storageAccountNameSecret 'Microsoft.KeyVault/vaults/secrets@2021-06-01-preview' = {
+resource storageAccountConnectionStringSecret 'Microsoft.KeyVault/vaults/secrets@2023-07-01' = {
+  parent: keyVault
+  name: 'StorageAccountConnectionString'
+  properties: {
+    value: 'DefaultEndpointsProtocol=https;AccountName=${storageAccountName};AccountKey=${storageAccount.listKeys().keys[0].value};EndpointSuffix=${environment().suffixes.storage}'
+  }
+}
+
+resource storageAccountNameSecret 'Microsoft.KeyVault/vaults/secrets@2023-07-01' = {
   parent: keyVault
   name: 'StorageAccountName'
   properties: {
@@ -112,7 +126,7 @@ resource storageAccountNameSecret 'Microsoft.KeyVault/vaults/secrets@2021-06-01-
   }
 }
 
-resource storageAccountKeySecret 'Microsoft.KeyVault/vaults/secrets@2021-06-01-preview' = {
+resource storageAccountKeySecret 'Microsoft.KeyVault/vaults/secrets@2023-07-01' = {
   parent: keyVault
   name: 'StorageAccountKey'
   properties: {

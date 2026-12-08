@@ -1,4 +1,4 @@
-// This Bicep file deploys a Cosmos DB Account with database and containers.
+// Cosmos DB (SQL API): account martadb, database PoetryDatabase (400 RU/s shared).
 
 @description('The location where the resources will be deployed.')
 param location string
@@ -12,7 +12,7 @@ param databaseName string = 'PoetryDatabase'
 @description('Throughput for the database (RU/s).')
 param databaseThroughput int = 400
 
-resource cosmosDb 'Microsoft.DocumentDB/databaseAccounts@2021-06-15' = {
+resource cosmosDb 'Microsoft.DocumentDB/databaseAccounts@2024-05-15' = {
   name: cosmosDbAccountName
   location: location
   kind: 'GlobalDocumentDB'
@@ -31,7 +31,7 @@ resource cosmosDb 'Microsoft.DocumentDB/databaseAccounts@2021-06-15' = {
   }
 }
 
-resource database 'Microsoft.DocumentDB/databaseAccounts/sqlDatabases@2021-06-15' = {
+resource database 'Microsoft.DocumentDB/databaseAccounts/sqlDatabases@2024-05-15' = {
   parent: cosmosDb
   name: databaseName
   properties: {
@@ -44,7 +44,7 @@ resource database 'Microsoft.DocumentDB/databaseAccounts/sqlDatabases@2021-06-15
   }
 }
 
-resource poemsContainer 'Microsoft.DocumentDB/databaseAccounts/sqlDatabases/containers@2021-06-15' = {
+resource poemsContainer 'Microsoft.DocumentDB/databaseAccounts/sqlDatabases/containers@2024-05-15' = {
   parent: database
   name: 'poems'
   properties: {
@@ -62,12 +62,17 @@ resource poemsContainer 'Microsoft.DocumentDB/databaseAccounts/sqlDatabases/cont
             path: '/*'
           }
         ]
+        excludedPaths: [
+          {
+            path: '/"_etag"/?'
+          }
+        ]
       }
     }
   }
 }
 
-resource routesContainer 'Microsoft.DocumentDB/databaseAccounts/sqlDatabases/containers@2021-06-15' = {
+resource routesContainer 'Microsoft.DocumentDB/databaseAccounts/sqlDatabases/containers@2024-05-15' = {
   parent: database
   name: 'routes'
   properties: {
@@ -85,12 +90,17 @@ resource routesContainer 'Microsoft.DocumentDB/databaseAccounts/sqlDatabases/con
             path: '/*'
           }
         ]
+        excludedPaths: [
+          {
+            path: '/"_etag"/?'
+          }
+        ]
       }
     }
   }
 }
 
-resource personalitiesContainer 'Microsoft.DocumentDB/databaseAccounts/sqlDatabases/containers@2021-06-15' = {
+resource personalitiesContainer 'Microsoft.DocumentDB/databaseAccounts/sqlDatabases/containers@2024-05-15' = {
   parent: database
   name: 'personalities'
   properties: {
@@ -108,12 +118,17 @@ resource personalitiesContainer 'Microsoft.DocumentDB/databaseAccounts/sqlDataba
             path: '/*'
           }
         ]
+        excludedPaths: [
+          {
+            path: '/"_etag"/?'
+          }
+        ]
       }
     }
   }
 }
 
-resource graphContainer 'Microsoft.DocumentDB/databaseAccounts/sqlDatabases/containers@2021-06-15' = {
+resource graphContainer 'Microsoft.DocumentDB/databaseAccounts/sqlDatabases/containers@2024-05-15' = {
   parent: database
   name: 'graph'
   properties: {
@@ -129,6 +144,11 @@ resource graphContainer 'Microsoft.DocumentDB/databaseAccounts/sqlDatabases/cont
         includedPaths: [
           {
             path: '/*'
+          }
+        ]
+        excludedPaths: [
+          {
+            path: '/"_etag"/?'
           }
         ]
       }
