@@ -13,6 +13,10 @@
       "allowedRoles": ["anonymous", "authenticated"]
     },
     {
+      "route": "/og-image.png",
+      "allowedRoles": ["anonymous", "authenticated"]
+    },
+    {
       "route": "/*.svg",
       "allowedRoles": ["anonymous", "authenticated"]
     },
